@@ -625,6 +625,13 @@ class TestWorkflowYaml(unittest.TestCase):
             self.assertIn(name, jobs)
             self.assertTrue(jobs[name]["runs-on"])
 
+    def test_app_audit_does_not_skip_in_artifact_mode(self) -> None:
+        job = self.doc["jobs"]["app_audit"]
+        self.assertEqual(job["needs"], "prepare_audit")
+        guard = job.get("if") or ""
+        self.assertIn("always()", guard)
+        self.assertIn("needs.prepare_audit.result == 'success'", guard)
+
 
 if __name__ == "__main__":
     unittest.main()
