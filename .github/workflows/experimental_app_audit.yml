@@ -251,6 +251,7 @@ jobs:
   app_audit:
     name: Deep app audit shard ${{ matrix.shard }}
     needs: prepare_audit
+    if: always() && needs.prepare_audit.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
