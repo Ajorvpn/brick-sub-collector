@@ -1,0 +1,355 @@
+name: Experimental App & 30s Stability Audit (Removable)
+
+# Deliberately workflow_dispatch ONLY: no push/schedule trigger ever exists here,
+# and the token is strictly read-only so this pipeline can never write main or sub.
+# Removal: rm -rf experimental/app_audit .github/workflows/experimental_app_audit.yml
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "artifact = audit an existing harvest report; fresh = harvest + audit + drift"
+        required: true
+        type: choice
+        options: ['artifact', 'fresh']
+        default: 'artifact'
+      source_run_id:
+        description: "Prior harvest run ID to audit when mode=artifact"
+        required: false
+        default: "46281036883"
+      compare_run_id:
+        description: "Baseline harvest run ID for drift diff when mode=fresh"
+        required: false
+        default: "46281036883"
+      max_total_nodes:
+        description: "Fresh harvest cap (used only when mode=fresh)"
+        required: false
+        default: "6000"
+      max_candidates:
+        description: "Fresh harvest candidate cap (matches baseline 200 for fair drift)"
+        required: false
+        default: "200"
+      min_speed_kbps:
+        description: "Fresh harvest min 304KB KB/s (used only when mode=fresh)"
+        required: false
+        default: "150"
+      stream_seconds:
+        description: "Sustained Google CDN stream test duration in seconds"
+        required: false
+        default: "30"
+      min_sustained_kbps:
+        description: "Strict sustained speed floor in KB/s"
+        required: false
+        default: "200"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  fresh_prep:
+    name: Fresh harvest prep
+    if: inputs.mode == 'fresh'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Fetch mehdirzfx/v2ray-sub catalog
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/mehdi-sub
+          git clone --depth 1 https://github.com/mehdirzfx/v2ray-sub.git /tmp/mehdi-sub
+          grep -c '^## ' /tmp/mehdi-sub/README.md
+      - name: Prepare harvest shards
+        run: |
+          set -euo pipefail
+          python3 -m experimental.harvest.prep \
+            --readme /tmp/mehdi-sub/README.md \
+            --out-dir audit-prep \
+            --shards 8 \
+            --max-total-nodes "${{ inputs.max_total_nodes }}" \
+            --max-per-sub 40
+      - name: Upload fresh prep
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-fresh-prep
+          path: audit-prep
+          retention-days: 1
+
+  fresh_harvest:
+    name: Fresh harvest shard ${{ matrix.shard }}
+    needs: fresh_prep
+    if: inputs.mode == 'fresh'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Install sing-box v1.14.4
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/sing-box.tar.gz \
+            "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz"
+          tar -xzf /tmp/sing-box.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/sing-box-1.14.4-linux-amd64/sing-box /usr/local/bin/sing-box
+          rm -rf /tmp/sing-box.tar.gz /tmp/sing-box-1.14.4-linux-amd64
+          sing-box version
+      - name: Download fresh prep
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-fresh-prep
+          path: harvest-prep
+      - name: Benchmark fresh shard
+        run: |
+          set -euo pipefail
+          python3 -m experimental.harvest.shard_bench \
+            --shard-file harvest-prep/shard_${{ matrix.shard }}.json \
+            --out-file audit-harvest-results/shard_result_${{ matrix.shard }}.json \
+            --singbox-bin "$(command -v sing-box)" \
+            --min-speed-kbps "${{ inputs.min_speed_kbps }}" \
+            --batch-size 32 \
+            --concurrency 16 \
+            --zombie-hold-sec 10
+      - name: Upload fresh harvest result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-fresh-harvest-${{ matrix.shard }}
+          path: audit-harvest-results
+          retention-days: 1
+
+  fresh_aggregate:
+    name: Fresh harvest aggregate
+    needs: [fresh_prep, fresh_harvest]
+    if: always() && inputs.mode == 'fresh' && needs.fresh_prep.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Download prep metadata
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-fresh-prep
+          path: harvest-prep
+      - name: Download fresh shard results
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: audit-fresh-harvest-*
+          path: harvest-results
+          merge-multiple: true
+      - name: Aggregate fresh candidates
+        run: |
+          set -euo pipefail
+          mkdir -p harvest-results
+          python3 -m experimental.harvest.aggregate \
+            --prep-meta harvest-prep/prep_meta.json \
+            --shard-results-dir harvest-results \
+            --out-dir audit-fresh \
+            --max-candidates "${{ inputs.max_candidates }}" \
+            --write-step-summary
+      - name: Upload fresh candidates
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-fresh-candidates
+          path: audit-fresh
+          retention-days: 1
+
+  prepare_audit:
+    name: Prepare audit shards
+    needs: [fresh_aggregate]
+    if: always() && (inputs.mode == 'artifact' || needs.fresh_aggregate.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Download prior harvest report
+        if: inputs.mode == 'artifact'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh run download "${{ inputs.source_run_id }}" -n harvest-final-report -D audit-input
+      - name: Download fresh harvest candidates
+        if: inputs.mode == 'fresh'
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-fresh-candidates
+          path: audit-input
+      - name: Best-effort baseline report for drift
+        if: inputs.mode == 'fresh' && inputs.compare_run_id != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh run download "${{ inputs.compare_run_id }}" -n harvest-final-report -D audit-baseline
+      - name: Prepare audit shards
+        run: |
+          set -euo pipefail
+          args=(
+            --input-file audit-input/harvest_candidates.txt
+            --out-dir audit-shards
+            --shards 8
+            --mode "${{ inputs.mode }}"
+          )
+          if [ "${{ inputs.mode }}" = "artifact" ]; then
+            args+=(--source-run-id "${{ inputs.source_run_id }}")
+          else
+            args+=(--source-run-id "")
+          fi
+          if [ -d audit-baseline ]; then
+            args+=(--baseline-dir audit-baseline)
+          fi
+          python3 -m experimental.app_audit.prepare_audit "${args[@]}"
+          if [ "${{ inputs.mode }}" = "fresh" ] && [ -f audit-input/source_leaderboard.json ]; then
+            cp audit-input/source_leaderboard.json audit-shards/fresh_leaderboard.json
+          fi
+          if [ -d audit-baseline ]; then
+            mkdir -p audit-shards/baseline
+            cp -f audit-baseline/* audit-shards/baseline/ 2>/dev/null || true
+          fi
+      - name: Upload audit shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-shards
+          path: audit-shards
+          retention-days: 1
+
+  app_audit:
+    name: Deep app audit shard ${{ matrix.shard }}
+    needs: prepare_audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Install sing-box v1.14.4
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/sing-box.tar.gz \
+            "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz"
+          tar -xzf /tmp/sing-box.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/sing-box-1.14.4-linux-amd64/sing-box /usr/local/bin/sing-box
+          rm -rf /tmp/sing-box.tar.gz /tmp/sing-box-1.14.4-linux-amd64
+          sing-box version
+      - name: Download audit shards
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-shards
+          path: audit-shards
+      - name: Audit shard
+        run: |
+          set -euo pipefail
+          python3 -m experimental.app_audit.audit_shard \
+            --shard-file audit-shards/audit_shard_${{ matrix.shard }}.json \
+            --out-file audit-results/audit_result_${{ matrix.shard }}.json \
+            --singbox-bin "$(command -v sing-box)" \
+            --batch-size 16 \
+            --concurrency 8 \
+            --stream-seconds "${{ inputs.stream_seconds }}" \
+            --min-sustained-kbps "${{ inputs.min_sustained_kbps }}"
+      - name: Upload audit result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-result-${{ matrix.shard }}
+          path: audit-results
+          retention-days: 1
+
+  aggregate_audit:
+    name: Aggregate audit report
+    needs: [prepare_audit, app_audit]
+    if: always() && needs.prepare_audit.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Download audit shards
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-shards
+          path: audit-shards
+      - name: Download audit results
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: audit-result-*
+          path: audit-results
+          merge-multiple: true
+      - name: Aggregate audit
+        run: |
+          set -euo pipefail
+          mkdir -p audit-results
+          args=(
+            --prep-meta audit-shards/audit_prep_meta.json
+            --shard-results-dir audit-results
+            --out-dir app-audit-final
+            --write-step-summary
+          )
+          if [ -f audit-shards/fresh_leaderboard.json ]; then
+            args+=(--fresh-leaderboard audit-shards/fresh_leaderboard.json)
+          fi
+          if [ -f audit-shards/baseline/harvest_candidates.txt ]; then
+            args+=(--baseline-candidates audit-shards/baseline/harvest_candidates.txt)
+          fi
+          if [ -f audit-shards/baseline/source_leaderboard.json ]; then
+            args+=(--baseline-leaderboard audit-shards/baseline/source_leaderboard.json)
+          fi
+          python3 -m experimental.app_audit.aggregate_audit "${args[@]}"
+      - name: Upload final audit report
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-audit-final-report
+          path: app-audit-final
+          retention-days: 7
