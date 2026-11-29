@@ -1,0 +1,158 @@
+name: Experimental Harvest Benchmark (730 Subs - Removable)
+
+# Deliberately workflow_dispatch ONLY: no push/schedule trigger ever exists here,
+# and the token is read-only so this pipeline can never write the sub branch.
+on:
+  workflow_dispatch:
+    inputs:
+      max_total_nodes:
+        description: "Maximum nodes kept after pre-filtering"
+        required: false
+        default: "6000"
+      max_per_sub:
+        description: "Maximum nodes credited to any single subscription (pass 1)"
+        required: false
+        default: "40"
+      min_speed_kbps:
+        description: "Minimum measured 304 KB throughput to win (KB/s)"
+        required: false
+        default: "150"
+      max_candidates:
+        description: "Maximum candidates written to harvest_candidates.txt"
+        required: false
+        default: "200"
+
+permissions:
+  contents: read
+
+jobs:
+  prep:
+    name: Prep (fetch 730 subs, rank, shard)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Fetch mehdirzfx/v2ray-sub catalog
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/mehdi-sub
+          git clone --depth 1 https://github.com/mehdirzfx/v2ray-sub.git /tmp/mehdi-sub
+          grep -c '^## ' /tmp/mehdi-sub/README.md
+      - name: Prepare shards
+        run: |
+          set -euo pipefail
+          python3 -m experimental.harvest.prep \
+            --readme /tmp/mehdi-sub/README.md \
+            --out-dir harvest-prep \
+            --shards 8 \
+            --max-total-nodes "${{ inputs.max_total_nodes }}" \
+            --max-per-sub "${{ inputs.max_per_sub }}"
+      - name: Upload shard inputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: harvest-shards
+          path: harvest-prep
+          retention-days: 1
+
+  benchmark:
+    name: Benchmark shard ${{ matrix.shard }}
+    needs: prep
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Install sing-box v1.14.4
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/sing-box.tar.gz \
+            "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz"
+          tar -xzf /tmp/sing-box.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/sing-box-1.14.4-linux-amd64/sing-box /usr/local/bin/sing-box
+          rm -rf /tmp/sing-box.tar.gz /tmp/sing-box-1.14.4-linux-amd64
+          sing-box version
+      - name: Download shard inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: harvest-shards
+          path: harvest-prep
+      - name: Benchmark shard
+        run: |
+          set -euo pipefail
+          python3 -m experimental.harvest.shard_bench \
+            --shard-file harvest-prep/shard_${{ matrix.shard }}.json \
+            --out-file harvest-results/shard_result_${{ matrix.shard }}.json \
+            --singbox-bin "$(command -v sing-box)" \
+            --min-speed-kbps "${{ inputs.min_speed_kbps }}" \
+            --batch-size 32 \
+            --concurrency 16 \
+            --zombie-hold-sec 10
+      - name: Upload shard result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: harvest-result-${{ matrix.shard }}
+          path: harvest-results
+          retention-days: 1
+
+  aggregate:
+    name: Aggregate leaderboard
+    needs: benchmark
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Download prep metadata
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: harvest-shards
+          path: harvest-prep
+      - name: Download shard results
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: harvest-result-*
+          path: harvest-results
+          merge-multiple: true
+      - name: Aggregate
+        run: |
+          set -euo pipefail
+          mkdir -p harvest-results
+          python3 -m experimental.harvest.aggregate \
+            --prep-meta harvest-prep/prep_meta.json \
+            --shard-results-dir harvest-results \
+            --out-dir harvest-final \
+            --max-candidates "${{ inputs.max_candidates }}" \
+            --write-step-summary
+      - name: Upload final report
+        uses: actions/upload-artifact@v4
+        with:
+          name: harvest-final-report
+          path: harvest-final
+          retention-days: 7
