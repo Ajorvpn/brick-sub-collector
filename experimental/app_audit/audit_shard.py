@@ -39,6 +39,7 @@ from experimental.app_audit.targets import (  # noqa: E402
     TG_DC_HOST,
     TG_DC_PORT,
     TG_MEDIA_MAX_BYTES,
+    TG_MEDIA_MAX_FILES,
     TG_MEDIA_MIN_BYTES,
     TRACE_URL,
     WA_WEB_URL,
@@ -146,6 +147,47 @@ async def fetch_limited_bytes(
     except Exception:
         return 0, total, time.monotonic() - started
     return status, total, time.monotonic() - started
+
+
+async def fetch_telegram_channel_media(
+    session: aiohttp.ClientSession,
+    media_urls: Sequence[str],
+    port: int,
+    budget_s: float = 12.0,
+    max_bytes: int = TG_MEDIA_MAX_BYTES,
+    max_files: int = TG_MEDIA_MAX_FILES,
+) -> Tuple[int, int, float]:
+    """Aggregate real Telegram CDN downloads; ``(ok_files, bytes, seconds)``.
+
+    ``t.me/s/wbnet`` often serves small (~25 KB) ``.jpg`` photos, so a single
+    URL can never reach the minimum on its own. Distinct files are fetched
+    until ``max_bytes`` or ``budget_s`` is exhausted, which keeps a large
+    ``.mp4`` first entry a single-request path (it fills ``max_bytes`` at once)
+    while a photo-heavy channel still accumulates a real aggregate transfer.
+    """
+    started = time.monotonic()
+    ok_files = 0
+    total_bytes = 0
+    elapsed_dl = 0.0
+    for url in list(media_urls or [])[: max(1, int(max_files))]:
+        if total_bytes >= int(max_bytes):
+            break
+        remaining = float(budget_s) - (time.monotonic() - started)
+        if remaining <= 0.0:
+            break
+        status, nbytes, seconds = await fetch_limited_bytes(
+            session,
+            url,
+            port,
+            timeout=remaining,
+            cap=int(max_bytes) - total_bytes,
+            headers=BROWSER_HEADERS,
+        )
+        if status in (200, 206) and nbytes > 0:
+            ok_files += 1
+            total_bytes += int(nbytes)
+            elapsed_dl += float(seconds)
+    return ok_files, total_bytes, elapsed_dl
 
 
 async def probe_http_connect_tcp(
@@ -311,19 +353,14 @@ async def probe_node(
     record["tg_ok"] = bool(status == 200 and "tgme_widget_message" in html)
     media_urls = extract_telegram_media_urls(html) if status == 200 else []
     if media_urls:
-        media_status, media_bytes, media_seconds = await fetch_limited_bytes(
-            session,
-            media_urls[0],
-            port,
-            12.0,
-            TG_MEDIA_MAX_BYTES,
-            headers=BROWSER_HEADERS,
+        ok_files, total_bytes, elapsed_dl = await fetch_telegram_channel_media(
+            session, media_urls, port
         )
-        record["tg_media_bytes"] = int(media_bytes)
-        if media_seconds > 0.0:
-            record["tg_media_kbps"] = round(media_bytes / 1024.0 / media_seconds, 1)
+        record["tg_media_bytes"] = int(total_bytes)
+        if elapsed_dl > 0.0:
+            record["tg_media_kbps"] = round(total_bytes / 1024.0 / elapsed_dl, 1)
         record["tg_media_ok"] = bool(
-            media_status in (200, 206) and media_bytes >= TG_MEDIA_MIN_BYTES
+            ok_files > 0 and total_bytes >= TG_MEDIA_MIN_BYTES
         )
 
     api_status, _api_text, _ah, _ae = await fetch_text(

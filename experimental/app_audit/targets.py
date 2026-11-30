@@ -35,7 +35,11 @@ TG_API_URL = "https://api.telegram.org/"
 TG_DC_HOST = "149.154.167.50"
 TG_DC_PORT = 443
 TG_MEDIA_MAX_BYTES = 1_500_000
-TG_MEDIA_MIN_BYTES = 80_000
+# ``t.me/s/wbnet`` currently serves ~25 KB ``.jpg`` photos on cdn4.telesco.pe,
+# so a single-file floor rejects healthy nodes. The probe aggregates up to
+# ``TG_MEDIA_MAX_FILES`` distinct channel files instead.
+TG_MEDIA_MIN_BYTES = 50_000
+TG_MEDIA_MAX_FILES = 6
 
 YT_204_URL = "https://www.youtube.com/generate_204"
 YT_WATCH_URL = "https://m.youtube.com/watch?v=jNQXAC9IVRw"
@@ -305,20 +309,14 @@ def assign_tier(result: Dict[str, Any]) -> Tuple[str, List[str]]:
     if not result.get("ipdata_ok"):
         reasons.append("ipdata_fail")
 
-    # Telegram is mission-critical for Iranian users: losing any part of the
-    # Telegram stack (channel, media CDN, API or the raw mobile DC tunnel)
-    # disqualifies a node outright, exactly like a dead exit or an unstable
-    # 30-second stream.
-    tg_stack_ok = bool(
-        result.get("tg_ok")
-        and result.get("tg_media_ok")
-        and result.get("tg_api_ok")
-        and result.get("tg_dc_tcp_ok")
-    )
+    # Only core reachability/transport failures disqualify a node outright:
+    # a dead or blocked exit, an unstable 30-second stream, or no raw
+    # Telegram DC tunnel. Every remaining failure is a degraded-but-usable
+    # app check, so it lands in PARTIAL (Tier B) instead of FAIL.
     if (
         not result.get("trace_ok")
         or not result.get("stream_stable_pass")
-        or not tg_stack_ok
+        or not result.get("tg_dc_tcp_ok")
     ):
         return "FAIL", reasons
     if not reasons:

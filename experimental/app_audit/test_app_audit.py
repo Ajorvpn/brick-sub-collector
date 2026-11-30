@@ -250,6 +250,15 @@ class TestTierAssignment(unittest.TestCase):
         self.assertEqual(tier, "PARTIAL")
         self.assertIn("wa_fail", reasons)
 
+    def test_partial_when_only_tg_media_fails(self) -> None:
+        """Run 46326513560: 164 nodes passed transport but got ``FAIL``."""
+        rec = _pass_record(LINK_REALITY, "fixture-exit-host-a")
+        rec["tg_media_ok"] = False
+        rec["tg_media_bytes"] = 25_098
+        tier, reasons = targets.assign_tier(rec)
+        self.assertEqual(tier, "PARTIAL")
+        self.assertEqual(reasons, ["tg_media_fail"])
+
     def test_fail_when_telegram_dc_tcp_fails(self) -> None:
         rec = _pass_record(LINK_REALITY, "203.0.113.13")
         rec["tg_dc_tcp_ok"] = False
@@ -271,6 +280,79 @@ class TestTierAssignment(unittest.TestCase):
         tier, reasons = targets.assign_tier(rec)
         self.assertEqual(tier, "FAIL")
         self.assertIn("trace_blocked_exit", reasons)
+
+
+class TestTelegramChannelMedia(unittest.IsolatedAsyncioTestCase):
+    """Pin the aggregate multi-file Telegram CDN probe (run 46326513560).
+
+    ``t.me/s/wbnet`` served ~25 KB ``.jpg`` photos on cdn4.telesco.pe, so the
+    old single-URL 80 KB floor failed the whole Telegram stack on healthy
+    nodes. No host is ever resolved here: the byte fetcher is patched out.
+    """
+
+    @staticmethod
+    def _photo_urls(count: int) -> List[str]:
+        return [
+            f"cdn4.telesco.pe/file/wbnet-photo-{index}.jpg"
+            for index in range(1, count + 1)
+        ]
+
+    async def test_telegram_media_aggregates_multiple_small_photos(self) -> None:
+        urls = self._photo_urls(4)
+        requested: List[str] = []
+
+        async def fake_fetch(
+            session: Any,
+            url: str,
+            port: int,
+            timeout: float,
+            cap: int,
+            headers: Any = None,
+        ) -> Any:
+            requested.append(url)
+            return 200, 25_098, 0.5
+
+        with mock.patch.object(
+            audit_shard, "fetch_limited_bytes", new=fake_fetch
+        ):
+            ok_files, total_bytes, elapsed = await (
+                audit_shard.fetch_telegram_channel_media(None, urls, 31_000)
+            )
+
+        self.assertEqual(len(requested), 4)
+        self.assertEqual(ok_files, 4)
+        self.assertEqual(total_bytes, 100_392)
+        self.assertAlmostEqual(elapsed, 2.0)
+        self.assertGreaterEqual(total_bytes, targets.TG_MEDIA_MIN_BYTES)
+        self.assertLess(total_bytes, targets.TG_MEDIA_MAX_BYTES)
+        self.assertEqual(round(total_bytes / 1024.0 / elapsed, 1), 49.0)
+
+    async def test_telegram_media_stops_early_on_large_video(self) -> None:
+        urls = ["cdn4.telesco.pe/file/wbnet-clip.mp4"] + self._photo_urls(3)
+        requested: List[str] = []
+
+        async def fake_fetch(
+            session: Any,
+            url: str,
+            port: int,
+            timeout: float,
+            cap: int,
+            headers: Any = None,
+        ) -> Any:
+            requested.append(url)
+            return 200, targets.TG_MEDIA_MAX_BYTES, 1.0
+
+        with mock.patch.object(
+            audit_shard, "fetch_limited_bytes", new=fake_fetch
+        ):
+            ok_files, total_bytes, elapsed = await (
+                audit_shard.fetch_telegram_channel_media(None, urls, 31_000)
+            )
+
+        self.assertEqual(requested, [urls[0]])
+        self.assertEqual(ok_files, 1)
+        self.assertEqual(total_bytes, targets.TG_MEDIA_MAX_BYTES)
+        self.assertAlmostEqual(elapsed, 1.0)
 
 
 class TestConnectTunnel(unittest.TestCase):
