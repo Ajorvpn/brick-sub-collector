@@ -466,6 +466,9 @@ async def audit_batch(
         (node, port, outbound)
         for (_record, node, outbound), port in zip(parsed, ports)
     ]
+    record_by_port: Dict[int, Dict[str, Any]] = {
+        int(port): record for (record, _node, _outbound), port in zip(parsed, ports)
+    }
     valid = await collector._bisect_valid_singbox_entries(
         binary, entries, bind_interface=""
     )
@@ -492,11 +495,13 @@ async def audit_batch(
         )
         if not await collector._wait_for_tcp_port(valid[0][1]):
             results.extend(
-                _failed_records([entry[0] for entry in valid], "singbox_not_ready")
+                _failed_records(
+                    [record_by_port[int(entry[1])] for entry in valid],
+                    "singbox_not_ready",
+                )
             )
             return results
 
-        record_by_port = {int(port): entry[0] for entry in valid}
         connector = aiohttp.TCPConnector(limit=max(8, concurrency * 4))
         sem = asyncio.Semaphore(max(1, int(concurrency)))
         async with aiohttp.ClientSession(connector=connector) as session:
@@ -506,7 +511,9 @@ async def audit_batch(
                         session, port, stream_seconds, min_sustained_kbps
                     )
 
-            probed = await asyncio.gather(*(_one(port) for port in valid_ports))
+            probed = await asyncio.gather(
+                *(_one(int(entry[1])) for entry in valid)
+            )
 
         for port, probe in probed:
             base = _base_record(record_by_port[int(port)])

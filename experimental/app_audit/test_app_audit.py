@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -545,6 +546,125 @@ class TestEndToEndAggregate(unittest.TestCase):
         self.assertTrue(vless["tls"]["record_fragment"])
         self.assertEqual(vless["tls"]["fragment_fallback_delay"], "500ms")
         self.assertEqual(cfg["outbounds"][1]["type"], "shadowsocks")
+
+
+class TestAuditBatch(unittest.IsolatedAsyncioTestCase):
+    """Pin the port -> original record mapping inside ``audit_batch``.
+
+    Run 46324125360 crashed all 8 shards with ``KeyError`` because
+    ``record_by_port`` was rebuilt from the ``(node, port, outbound)`` entries
+    with a leaked loop variable, and ``_failed_records`` received
+    ``NodeInfo`` objects instead of the original candidate dicts. These tests
+    advance no network traffic and never launch a real sing-box process.
+    """
+
+    @staticmethod
+    def _candidates(links: List[str]) -> List[Dict[str, Any]]:
+        return [
+            {"link": link, "proto_sec_net": "vless+reality+tcp", "port": 443}
+            for link in links
+        ]
+
+    @staticmethod
+    def _fake_proc() -> Any:
+        class _Proc:
+            returncode: Optional[int] = None
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            async def wait(self) -> int:
+                return 0
+
+        return _Proc()
+
+    async def test_audit_batch_maps_multiple_ports_to_original_records(self) -> None:
+        links = [LINK_REALITY, LINK_VLESS_TLS_WS, LINK_TROJAN]
+        records = self._candidates(links)
+        allocated: List[int] = []
+        real_alloc = audit_shard.collector._allocate_free_ports
+
+        def fake_alloc(count: int) -> List[int]:
+            ports = real_alloc(count)
+            allocated.extend(ports)
+            return ports
+
+        async def fake_bisect(binary: str, entries: List[Any], bind_interface: Any = None) -> List[Any]:
+            return list(entries)
+
+        async def fake_wait(*args: Any, **kwargs: Any) -> bool:
+            return True
+
+        async def fake_probe(
+            session: Any, port: int, seconds: float, min_sustained_kbps: float
+        ) -> Dict[str, Any]:
+            payload = _pass_record("", "fixture-exit-host")
+            payload.pop("link", None)
+            payload["exit_country"] = f"Z{port}"
+            payload["stream_kbps"] = float(port % 997)
+            return payload
+
+        async def fake_exec(*args: Any, **kwargs: Any) -> Any:
+            return self._fake_proc()
+
+        with mock.patch.object(
+            audit_shard.collector, "_allocate_free_ports", new=fake_alloc
+        ), mock.patch.object(
+            audit_shard.collector, "_bisect_valid_singbox_entries", new=fake_bisect
+        ), mock.patch.object(
+            audit_shard.collector, "_wait_for_tcp_port", new=fake_wait
+        ), mock.patch.object(
+            audit_shard.asyncio, "create_subprocess_exec", new=fake_exec
+        ), mock.patch.object(
+            audit_shard, "probe_node", new=fake_probe
+        ):
+            results = await audit_shard.audit_batch("sing-box", records)
+
+        self.assertEqual(len(allocated), 3)
+        self.assertEqual(len(set(allocated)), 3)
+        self.assertEqual(len(results), 3)
+        by_link = {record["link"]: record for record in results}
+        self.assertEqual(set(by_link), set(links))
+        for candidate, port in zip(records, allocated):
+            result = by_link[candidate["link"]]
+            self.assertTrue(result["singbox_valid"])
+            self.assertEqual(result["link"], candidate["link"])
+            self.assertEqual(result["exit_country"], f"Z{port}")
+
+    async def test_audit_batch_singbox_not_ready_returns_failed_record_dicts(
+        self,
+    ) -> None:
+        links = [LINK_REALITY, LINK_TROJAN]
+        records = self._candidates(links)
+
+        async def fake_bisect(binary: str, entries: List[Any], bind_interface: Any = None) -> List[Any]:
+            return list(entries)
+
+        async def fake_wait(*args: Any, **kwargs: Any) -> bool:
+            return False
+
+        async def fake_probe(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+            raise AssertionError("probe_node must not run when the port never opens")
+
+        async def fake_exec(*args: Any, **kwargs: Any) -> Any:
+            return self._fake_proc()
+
+        with mock.patch.object(
+            audit_shard.collector, "_bisect_valid_singbox_entries", new=fake_bisect
+        ), mock.patch.object(
+            audit_shard.collector, "_wait_for_tcp_port", new=fake_wait
+        ), mock.patch.object(
+            audit_shard.asyncio, "create_subprocess_exec", new=fake_exec
+        ), mock.patch.object(
+            audit_shard, "probe_node", new=fake_probe
+        ):
+            results = await audit_shard.audit_batch("sing-box", records)
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual({record["link"] for record in results}, set(links))
+        for result in results:
+            self.assertEqual(result["tier"], "FAIL")
+            self.assertIn("singbox_not_ready", result["fail_reasons"])
 
 
 @unittest.skipIf(yaml is None, "PyYAML not installed")
