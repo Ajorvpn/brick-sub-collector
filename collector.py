@@ -26,7 +26,16 @@ Outputs are written to ``output/``:
 
 Usage
 -----
-    python collector.py
+    python collector.py                      # https_entry (default)
+    python collector.py --limit 5 --dry-run  # fast local https_entry check
+    BRICK_COLLECTOR_MODE=legacy python collector.py   # parked legacy pipeline
+
+Collector modes (``BRICK_COLLECTOR_MODE``):
+
+  ``https_entry`` (default)  Secret-only HTTPS entry-hop pipeline. Upstream URLs
+                            come exclusively from ``BRICK_ENTRY_SOURCE_URLS``.
+  ``legacy``                The public-source pipeline documented above, kept
+                            intact behind the explicit reserve mode.
 """
 
 from __future__ import annotations
@@ -4551,7 +4560,29 @@ def load_sources() -> List[str]:
         return sources
 
 
-async def main() -> int:
+def collector_mode() -> str:
+    """Resolve ``BRICK_COLLECTOR_MODE`` (default: ``https_entry``)."""
+    from brick_entry.pipeline import resolve_mode
+
+    return resolve_mode(os.environ.get("BRICK_COLLECTOR_MODE"))
+
+
+async def main(limit: Optional[int] = None, dry_run: bool = False) -> int:
+    """Dispatch to the configured mode; never falls back between modes."""
+    try:
+        mode = collector_mode()
+    except ValueError as exc:
+        print(f"[fatal] {exc}", file=sys.stderr)
+        return 2
+    if mode == "https_entry":
+        from brick_entry import run_entry_pipeline
+
+        return await run_entry_pipeline(limit=limit, dry_run=dry_run)
+    return await _legacy_main()
+
+
+async def _legacy_main() -> int:
+    """Parked legacy public-source pipeline (``BRICK_COLLECTOR_MODE=legacy``)."""
     try:
         return await _main_impl()
     except Exception as exc:
@@ -4748,7 +4779,10 @@ async def _main_impl() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    from brick_entry import parse_cli_args
+
+    _cli_limit, _cli_dry_run = parse_cli_args(sys.argv[1:])
+    sys.exit(asyncio.run(main(limit=_cli_limit, dry_run=_cli_dry_run)))
 
 
 

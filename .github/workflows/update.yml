@@ -6,6 +6,15 @@ on:
   schedule:
     - cron: "0 */2 * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Collector mode (https_entry = secret-backed entry hops)"
+        required: false
+        default: https_entry
+        type: choice
+        options:
+          - https_entry
+          - legacy
 
 permissions:
   contents: write
@@ -18,6 +27,8 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
+    env:
+      BRICK_COLLECTOR_MODE: ${{ github.event.inputs.mode || 'https_entry' }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -42,6 +53,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BRICK_SUB_AES_KEY: ${{ secrets.BRICK_SUB_AES_KEY }}
           IPDATA_API_KEY: ${{ secrets.IPDATA_API_KEY }}
+          # Secret-only upstream ingestion: entry-hop sources are NEVER in the repo.
+          BRICK_ENTRY_SOURCE_URLS: ${{ secrets.BRICK_ENTRY_SOURCE_URLS }}
         run: python collector.py
       - name: Publish generated files to the subscription branch
         env:
