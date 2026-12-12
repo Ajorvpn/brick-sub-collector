@@ -1,0 +1,33 @@
+{
+  "updated_at": "2026-12-12T04:41:21Z",
+  "mode": "https_entry",
+  "main_sub_count": 30,
+  "distinct_countries": 8,
+  "countries": {
+    "DE": {
+      "count": 5
+    },
+    "FI": {
+      "count": 2
+    },
+    "FR": {
+      "count": 5
+    },
+    "GB": {
+      "count": 4
+    },
+    "IT": {
+      "count": 5
+    },
+    "NL": {
+      "count": 5
+    },
+    "PL": {
+      "count": 2
+    },
+    "SE": {
+      "count": 2
+    }
+  },
+  "alerts": []
+}
