@@ -70,7 +70,9 @@ except ImportError:  # pragma: no cover - only when the package is missing
 # ---------------------------------------------------------------------------
 
 SOURCES_FILE = "sources.txt"
-OUTPUT_DIR = "output"
+# Local runs write to ./output. The workflow sets BRICK_OUTPUT_DIR so each run
+# collects into its own empty directory and never into the checkout.
+OUTPUT_DIR = (os.environ.get("BRICK_OUTPUT_DIR") or "").strip() or "output"
 COUNTRIES_DIR = os.path.join(OUTPUT_DIR, "countries")
 PROTOCOLS_DIR = os.path.join(OUTPUT_DIR, "protocols")
 

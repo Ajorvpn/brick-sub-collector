@@ -55,35 +55,63 @@ jobs:
           IPDATA_API_KEY: ${{ secrets.IPDATA_API_KEY }}
           # Secret-only upstream ingestion: entry-hop sources are NEVER in the repo.
           BRICK_ENTRY_SOURCE_URLS: ${{ secrets.BRICK_ENTRY_SOURCE_URLS }}
-        run: python collector.py
+        run: |
+          set -euo pipefail
+          # One empty output directory per run. The collector writes only here,
+          # so the checkout's output/ and any file from an earlier run are out
+          # of reach of both collection and publication.
+          OUTPUT_DIR="${RUNNER_TEMP:-/tmp}/brick-output-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
+          rm -rf "$OUTPUT_DIR"
+          mkdir -p "$OUTPUT_DIR"
+          export BRICK_OUTPUT_DIR="$OUTPUT_DIR"
+          echo "BRICK_OUTPUT_DIR=$OUTPUT_DIR" >> "${GITHUB_ENV:?GITHUB_ENV is not set}"
+          echo "collector_output_dir=$OUTPUT_DIR"
+          # Capture the collector exit code immediately. No continue-on-error
+          # and no "|| true": the real status must survive to check-exit.
+          set +e
+          python collector.py
+          code=$?
+          set -e
+          echo "collector_exit_code=$code"
+          # Exit 6 is metadata-only: the three required files were written, but
+          # a stale feed.meta.json could not be removed. The feed still
+          # publishes, without metadata. Any other non-zero code is a real
+          # collection, verification or primary-output failure: the job stops
+          # here and the publish step never runs.
+          python3 -m brick_entry.stage check-exit "$code"
+          # Recorded only after the gate accepted the code, so the publish step
+          # can refuse a run whose collection failed without relying on the
+          # runner to skip the next step.
+          echo "BRICK_COLLECTOR_EXIT=$code" >> "$GITHUB_ENV"
       - name: Publish generated files to the subscription branch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [ ! -d "output" ]; then
-            echo "No output directory found. Skipping push."
-            exit 0
+          # Both directories come from this run only. A missing run directory or
+          # a missing required artifact is a staging failure: nothing publishes.
+          # The exit code is recorded only when the collect step accepted it, so
+          # a failed collection can never publish, even when this step runs.
+          COLLECTOR_EXIT="${BRICK_COLLECTOR_EXIT:?collector exit code is not set}"
+          case "$COLLECTOR_EXIT" in
+            0|6) echo "collector_exit_code=$COLLECTOR_EXIT (publication allowed)" ;;
+            *) echo "Collector failed with exit $COLLECTOR_EXIT; nothing may publish." >&2
+               exit 1 ;;
+          esac
+          OUTPUT_DIR="${BRICK_OUTPUT_DIR:?collector output directory is not set}"
+          echo "staging from $OUTPUT_DIR"
+          if [ ! -d "$OUTPUT_DIR" ]; then
+            echo "Collector output directory is missing; nothing may publish." >&2
+            exit 1
           fi
-          PUBLISH_DIR=/tmp/sub-publish
+          PUBLISH_DIR="${RUNNER_TEMP:-/tmp}/brick-publish-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
           rm -rf "$PUBLISH_DIR"
           mkdir -p "$PUBLISH_DIR"
-          # Only the generated subscription files ever reach the sub branch:
-          # source files, tests, workflows and caches stay out of the temp repo.
-          cp -a output/. "$PUBLISH_DIR"/
-          # Encrypted subscription (exists only when BRICK_SUB_AES_KEY is set).
-          if [ -f output/sub_enc.txt ]; then
-            cp output/sub_enc.txt "$PUBLISH_DIR"/sub_enc.txt
-          fi
-          if [ -f output/candidates.txt ]; then
-            cp output/candidates.txt "$PUBLISH_DIR"/candidates.txt
-          fi
-          # Xray 26+ FinalMask (fm=) mirrors for v2rayN / v2rayNG.
-          for frag in servers_xray_frag.txt sub_xray_frag.txt; do
-            if [ -f "output/$frag" ]; then
-              cp "output/$frag" "$PUBLISH_DIR/$frag"
-            fi
-          done
+          # Only an explicit allowlist of generated subscription files ever
+          # reaches the sub branch: a fresh directory means a stale or
+          # temporary file from the run output cannot be copied by accident.
+          # feed.meta.json is staged only when it describes the staged feed.
+          python3 -m brick_entry.stage stage "$OUTPUT_DIR" "$PUBLISH_DIR"
           cd "$PUBLISH_DIR"
           git init -q -b sub
           git config user.name "github-actions[bot]"

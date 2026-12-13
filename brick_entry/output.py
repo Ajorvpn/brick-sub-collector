@@ -6,6 +6,9 @@ subscription URL keeps working:
   output/servers.txt   plain text, one URI per line
   output/sub.txt       Base64 of the same plain text (the file the app fetches)
   output/status.json   brand-free health summary
+
+``feed.meta.json`` is an optional sidecar written after these three files (see
+``feed_meta``); its absence never changes the files above.
 """
 
 from __future__ import annotations
@@ -19,10 +22,20 @@ from typing import Any, Dict, List, Sequence
 from .remark import encode_subscription
 from .select import Selected, selection_summary
 
+# Local runs keep writing to ./output. The workflow overrides the directory so
+# each run collects into its own empty directory instead of the checkout.
+OUTPUT_DIR_ENV = "BRICK_OUTPUT_DIR"
 DEFAULT_OUTPUT_DIR = "output"
 SERVERS_NAME = "servers.txt"
 SUB_NAME = "sub.txt"
 STATUS_NAME = "status.json"
+FEED_META_NAME = "feed.meta.json"
+
+
+def output_dir_from_env() -> str:
+    """The run's output directory: ``BRICK_OUTPUT_DIR``, else ``output``."""
+    value = (os.environ.get(OUTPUT_DIR_ENV) or "").strip()
+    return value or DEFAULT_OUTPUT_DIR
 
 
 def write_plain(path: str, lines: Sequence[str]) -> None:
@@ -69,8 +82,14 @@ def write_subscription(
 
 
 def written_paths(output_dir: str = DEFAULT_OUTPUT_DIR) -> List[str]:
+    """Every artifact a successful publish may contain, in write order.
+
+    The optional metadata file may be absent when its own write failed; the
+    list stays complete so a consumer cannot silently miss it.
+    """
     return [
         os.path.join(output_dir, SERVERS_NAME),
         os.path.join(output_dir, SUB_NAME),
         os.path.join(output_dir, STATUS_NAME),
+        os.path.join(output_dir, FEED_META_NAME),
     ]

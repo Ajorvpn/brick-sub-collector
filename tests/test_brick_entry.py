@@ -8,6 +8,8 @@ binary is absent.
 
 import asyncio
 import base64
+import contextlib
+import hashlib
 import json
 import os
 import ssl
@@ -20,7 +22,16 @@ from urllib.parse import quote, unquote, urlsplit
 import collector
 
 import brick_entry
-from brick_entry import entry_parser, output, pipeline, remark, select, singbox, verify
+from brick_entry import (
+    entry_parser,
+    feed_meta,
+    output,
+    pipeline,
+    remark,
+    select,
+    singbox,
+    verify,
+)
 from brick_entry.entry_parser import Entry, parse_entries, parse_entry
 
 # RFC 5737 / RFC 3849 placeholders only: no real third-party address appears in
@@ -867,6 +878,309 @@ class TestPipelineDropInOutput(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(code, 0)
         self.assertEqual(captured["count"], 1)
+
+
+class TestFeedMetadata(unittest.IsolatedAsyncioTestCase):
+    """The optional ``feed.meta.json`` sidecar (offline, fixed clock)."""
+
+    FIXED_TIME = "2026-12-12T04:47:33Z"
+
+    def _payloads(self):
+        plain = "\n".join(
+            [
+                f"https://{PUBLIC_A}:443#de-01",
+                f"https://{PUBLIC_B}:443?security=tls#nl-01",
+            ]
+        )
+        return [base64.b64encode(plain.encode()).decode()]
+
+    def _verified(self):
+        return [
+            _verified(PUBLIC_A, "DE", kbps=900.0),
+            _verified(PUBLIC_B, "NL", kbps=800.0),
+        ]
+
+    def _patchers(self, extra_env=None):
+        env = {"BRICK_ENTRY_SOURCE_URLS": "https://feed.invalid/list.txt"}
+        env.update(extra_env or {})
+        return [
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(
+                pipeline,
+                "fetch_source_payloads",
+                new=mock.AsyncMock(return_value=self._payloads()),
+            ),
+            mock.patch.object(
+                pipeline,
+                "verify_entries",
+                new=mock.AsyncMock(return_value=self._verified()),
+            ),
+            mock.patch.object(
+                pipeline, "find_singbox_binary", return_value="/bin/true"
+            ),
+            mock.patch.object(
+                pipeline,
+                "parse_entries",
+                side_effect=lambda payloads: entry_parser.parse_entries(
+                    payloads, allow_documentation=True
+                ),
+            ),
+        ]
+
+    async def _run(self, out_dir, extra_env=None, extra_patchers=None):
+        """Run the pipeline once at a frozen wall clock.
+
+        ``output.time`` is the module the writer reads, so patching ``strftime``
+        there freezes ``status.json`` and the sidecar together.
+        """
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(
+                    output.time, "strftime", return_value=self.FIXED_TIME
+                )
+            )
+            for patcher in self._patchers(extra_env) + list(extra_patchers or []):
+                stack.enter_context(patcher)
+            return await pipeline.run_entry_pipeline(output_dir=out_dir)
+
+    def _meta_path(self, out_dir):
+        return os.path.join(out_dir, output.FEED_META_NAME)
+
+    def _read_meta(self, out_dir):
+        with open(self._meta_path(out_dir), "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    async def test_meta_written_beside_feed_with_required_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "output")
+            code = await self._run(out_dir, {"GITHUB_SHA": ""})
+            self.assertEqual(code, 0)
+            self.assertTrue(os.path.isfile(self._meta_path(out_dir)))
+
+            meta = self._read_meta(out_dir)
+            self.assertEqual(meta["schema_version"], 1)
+            self.assertIsInstance(meta["schema_version"], int)
+            self.assertRegex(
+                meta["generated_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+            )
+            self.assertEqual(meta["generated_at"], self.FIXED_TIME)
+            self.assertRegex(meta["feed_sha256"], r"^[0-9a-f]{64}$")
+            self.assertIsInstance(meta["entry_count"], int)
+            self.assertIsInstance(meta["country_counts"], dict)
+            self.assertNotIn("feed_version", meta)
+            self.assertNotIn("source_revision", meta)
+
+            # Counts come from this fixture (2 entries, one per country).
+            self.assertEqual(meta["entry_count"], 2)
+            self.assertEqual(meta["country_counts"], {"DE": 1, "NL": 1})
+
+            with open(
+                os.path.join(out_dir, output.STATUS_NAME), "r", encoding="utf-8"
+            ) as handle:
+                report = json.load(handle)
+            self.assertEqual(meta["generated_at"], report["updated_at"])
+
+    async def test_feed_sha256_covers_raw_base64_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "output")
+            self.assertEqual(await self._run(out_dir, {"GITHUB_SHA": ""}), 0)
+
+            with open(os.path.join(out_dir, output.SUB_NAME), "rb") as handle:
+                raw = handle.read()
+            decoded = base64.b64decode(raw).decode("utf-8")
+            raw_digest = hashlib.sha256(raw).hexdigest()
+            decoded_digest = hashlib.sha256(decoded.encode("utf-8")).hexdigest()
+
+            # The fixture must be able to tell the two byte domains apart.
+            self.assertNotEqual(raw_digest, decoded_digest)
+            self.assertEqual(self._read_meta(out_dir)["feed_sha256"], raw_digest)
+            self.assertNotEqual(
+                self._read_meta(out_dir)["feed_sha256"], decoded_digest
+            )
+
+    async def test_feed_files_byte_identical_with_meta_writer_disabled(self):
+        names = (output.SERVERS_NAME, output.SUB_NAME, output.STATUS_NAME)
+        with tempfile.TemporaryDirectory() as tmp:
+            enabled_dir = os.path.join(tmp, "output")
+            disabled_dir = os.path.join(tmp, "output-disabled")
+            self.assertEqual(await self._run(enabled_dir, {"GITHUB_SHA": ""}), 0)
+            self.assertEqual(
+                await self._run(
+                    disabled_dir,
+                    {"GITHUB_SHA": ""},
+                    [mock.patch.object(pipeline, "write_feed_meta", return_value=None)],
+                ),
+                0,
+            )
+            self.assertFalse(os.path.exists(self._meta_path(disabled_dir)))
+            for name in names:
+                with open(os.path.join(enabled_dir, name), "rb") as handle:
+                    left = handle.read()
+                with open(os.path.join(disabled_dir, name), "rb") as handle:
+                    right = handle.read()
+                self.assertEqual(left, right, name)
+
+    async def test_source_revision_used_when_valid(self):
+        revision = "b171b12c1439d98ff638d36ab672be3b38822dff"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "output")
+            self.assertEqual(await self._run(out_dir, {"GITHUB_SHA": revision}), 0)
+            self.assertEqual(self._read_meta(out_dir)["source_revision"], revision)
+
+    async def test_source_revision_omitted_when_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "output")
+            self.assertEqual(
+                await self._run(out_dir, {"GITHUB_SHA": "not-a-commit"}), 0
+            )
+            self.assertNotIn("source_revision", self._read_meta(out_dir))
+
+    def test_serialisation_is_canonical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sub_path = os.path.join(tmp, output.SUB_NAME)
+            with open(sub_path, "wb") as handle:
+                handle.write(b"aHR0cHM6Ly8xOTguNTEuMTAwLjc6NDQzL25vbmUK")
+            meta = feed_meta.build_feed_meta(
+                sub_path,
+                generated_at=self.FIXED_TIME,
+                entry_count=1,
+                country_counts={"NL": 1},
+            )
+            first = feed_meta.serialize_feed_meta(meta)
+            second = feed_meta.serialize_feed_meta(meta)
+            self.assertEqual(first, second)
+            self.assertTrue(first.endswith(b"\n"))
+            self.assertNotIn(b": ", first)
+            self.assertNotIn(b"\n  ", first)
+            self.assertNotIn(b"feed_version", first)
+
+    async def test_written_paths_includes_feed_meta(self):
+        paths = output.written_paths("out")
+        self.assertIn(os.path.join("out", output.FEED_META_NAME), paths)
+        self.assertEqual(len(paths), 4)
+
+    async def test_metadata_write_failure_keeps_feed_and_drops_stale_sidecar(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "output")
+            os.makedirs(out_dir)
+            with open(self._meta_path(out_dir), "w", encoding="utf-8") as handle:
+                handle.write('{"schema_version":1,"generated_at":"2026-01-01T00:00:00Z"}\n')
+
+            code = await self._run(
+                out_dir,
+                {"GITHUB_SHA": ""},
+                [
+                    mock.patch.object(
+                        feed_meta, "_write_atomic", side_effect=OSError("disk full")
+                    )
+                ],
+            )
+            self.assertEqual(code, 0)
+
+            with open(os.path.join(out_dir, output.SUB_NAME), "rb") as handle:
+                encoded = handle.read()
+            with open(
+                os.path.join(out_dir, output.SERVERS_NAME), "r", encoding="utf-8"
+            ) as handle:
+                plain = handle.read()
+            self.assertEqual(base64.b64decode(encoded).decode("utf-8"), plain)
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, output.STATUS_NAME)))
+            # The stale sidecar must not be left for the publish step to copy.
+            self.assertFalse(os.path.exists(self._meta_path(out_dir)))
+
+    async def test_unremovable_stale_sidecar_withholds_publication(self):
+        """Old sidecar + failed unlink + failed new write must not publish.
+
+        The publish step must never stage a stale sidecar beside the new feed.
+        The run exits 6 (metadata-only); the workflow maps that code to
+        "publish the feed without feed.meta.json". The new feed must stay
+        valid on disk.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "output")
+            os.makedirs(out_dir)
+            meta_path = self._meta_path(out_dir)
+            stale = (
+                '{"schema_version":1,"generated_at":"2026-11-28T00:10:32Z",'
+                '"feed_sha256":"' + "0" * 64 + '"}\n'
+            )
+            with open(meta_path, "w", encoding="utf-8") as handle:
+                handle.write(stale)
+
+            real_unlink = os.unlink
+
+            def unlink(target, *args, **kwargs):
+                if os.path.abspath(target) == os.path.abspath(meta_path):
+                    raise PermissionError(13, "simulated unlink failure", target)
+                return real_unlink(target, *args, **kwargs)
+
+            with mock.patch("os.unlink", side_effect=unlink):
+                code = await self._run(
+                    out_dir,
+                    {"GITHUB_SHA": ""},
+                    [
+                        mock.patch.object(
+                            feed_meta, "_write_atomic", side_effect=OSError("disk full")
+                        )
+                    ],
+                )
+
+            # Exit 6 tells the workflow to stage the feed without metadata.
+            self.assertEqual(code, pipeline.EXIT_STALE_FEED_META)
+            self.assertNotEqual(code, 0)
+            # The stale sidecar is still there and unchanged; only the exit
+            # code keeps it out of the publication directory.
+            with open(meta_path, "r", encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), stale)
+
+            # The new feed itself was written and is valid.
+            with open(os.path.join(out_dir, output.SUB_NAME), "rb") as handle:
+                encoded = handle.read()
+            with open(
+                os.path.join(out_dir, output.SERVERS_NAME), "r", encoding="utf-8"
+            ) as handle:
+                plain = handle.read()
+            self.assertEqual(base64.b64decode(encoded).decode("utf-8"), plain)
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, output.STATUS_NAME)))
+
+    def test_stale_sidecar_that_cannot_be_removed_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_path = os.path.join(tmp, output.FEED_META_NAME)
+            with open(meta_path, "w", encoding="utf-8") as handle:
+                handle.write('{"schema_version":1}\n')
+            with open(os.path.join(tmp, output.SUB_NAME), "wb") as handle:
+                handle.write(b"YQ==")
+
+            real_unlink = os.unlink
+
+            def unlink(target, *args, **kwargs):
+                if os.path.abspath(target) == os.path.abspath(meta_path):
+                    raise PermissionError(13, "simulated unlink failure", target)
+                return real_unlink(target, *args, **kwargs)
+
+            with mock.patch("os.unlink", side_effect=unlink):
+                with self.assertRaises(feed_meta.StaleFeedMetaError):
+                    feed_meta.write_feed_meta(
+                        tmp,
+                        generated_at=self.FIXED_TIME,
+                        entry_count=1,
+                        country_counts={"DE": 1},
+                    )
+
+    async def test_primary_feed_write_failure_is_not_reported_as_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "output")
+            with self.assertRaises(OSError):
+                await self._run(
+                    out_dir,
+                    {"GITHUB_SHA": ""},
+                    [
+                        mock.patch.object(
+                            pipeline, "write_subscription", side_effect=OSError("boom")
+                        )
+                    ],
+                )
+            self.assertFalse(os.path.exists(self._meta_path(out_dir)))
 
 
 class TestCliParsing(unittest.TestCase):

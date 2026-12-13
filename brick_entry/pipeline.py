@@ -15,7 +15,12 @@ from typing import List, Optional, Sequence, Tuple
 import aiohttp
 
 from .entry_parser import parse_entries, split_source_urls
-from .output import DEFAULT_OUTPUT_DIR, write_subscription
+from .feed_meta import (
+    StaleFeedMetaError,
+    source_revision_from_env,
+    write_feed_meta,
+)
+from .output import DEFAULT_OUTPUT_DIR, output_dir_from_env, write_subscription
 from .remark import render_subscription
 from .select import (
     DEFAULT_MAX_COUNTRIES,
@@ -47,6 +52,9 @@ EXIT_MISSING_SOURCES = 2
 EXIT_NO_ENTRIES = 3
 EXIT_NO_SINGBOX = 4
 EXIT_NO_VERIFIED = 5
+# A stale sidecar could not be removed: publishing the directory would mix
+# metadata for the previous feed with the new one. Nothing is published.
+EXIT_STALE_FEED_META = 6
 
 _MODE_ALIASES = {
     "": MODE_HTTPS_ENTRY,
@@ -172,9 +180,15 @@ def _print_selection(selected: Sequence) -> None:
 async def run_entry_pipeline(
     limit: Optional[int] = None,
     dry_run: bool = False,
-    output_dir: str = DEFAULT_OUTPUT_DIR,
+    output_dir: Optional[str] = None,
 ) -> int:
-    """Run the https_entry pipeline; returns a process exit code."""
+    """Run the https_entry pipeline; returns a process exit code.
+
+    *output_dir* defaults to ``BRICK_OUTPUT_DIR`` (the workflow's per-run
+    directory) and falls back to ``output`` for local runs.
+    """
+    output_dir = output_dir or output_dir_from_env()
+
     urls = split_source_urls(os.environ.get(SOURCE_URLS_ENV, ""))
     if not urls:
         print(_MISSING_SOURCE_HELP, file=sys.stderr)
@@ -249,6 +263,32 @@ async def run_entry_pipeline(
         f"[entry] wrote {report['main_sub_count']} node(s) to "
         f"{output_dir}/servers.txt and {output_dir}/sub.txt (Base64)"
     )
+
+    # Optional sidecar, written after the feed so its digest covers the exact
+    # bytes on disk. It reuses the publish timestamp already captured for
+    # status.json, so one publish carries one clock reading. A failure here is
+    # logged by the writer and never turns a good publish into a bad exit code.
+    try:
+        meta_path = write_feed_meta(
+            output_dir,
+            generated_at=report["updated_at"],
+            entry_count=len(lines),
+            country_counts=selection_summary(selected),
+            source_revision=source_revision_from_env(),
+        )
+    except StaleFeedMetaError as exc:
+        # The new feed is valid on disk, but the output directory still holds
+        # metadata for the previous feed. Exit 6 is metadata-only: the publish
+        # step stages the feed without feed.meta.json and never copies the
+        # stale file.
+        print(
+            f"[entry] stale feed metadata cannot be removed ({exc}); "
+            "publishing feed without metadata",
+            file=sys.stderr,
+        )
+        return EXIT_STALE_FEED_META
+    if meta_path is None:
+        print("[entry] feed published without optional metadata")
     return 0
 
 
